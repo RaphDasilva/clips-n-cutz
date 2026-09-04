@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect } from 'react'
+import TeamNoticeCard from '@/components/TeamNoticeCard'
 import { getSession } from '@/lib/auth'
 import { useRouter } from 'next/navigation'
 import { useClientMask } from '@/lib/demo-mode'
@@ -121,6 +122,8 @@ export default function OwnerTeamPage() {
           Add Account
         </button>
       </div>
+
+      <TeamNoticeCard />
 
       {loading ? (
         <div className="space-y-2">

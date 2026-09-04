@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState, useCallback, useMemo } from 'react'
+import TeamNoticeCard from '@/components/TeamNoticeCard'
 import type { User, Service } from '@/types/database'
 
 type StaffMember = Omit<User, 'pin_hash'> & { serviceIds: string[]; categories: string[] }
@@ -180,6 +181,8 @@ export default function TeamPage() {
           Add Staff
         </button>
       </div>
+
+      <TeamNoticeCard />
 
       {loading ? (
         <div className="space-y-2">
