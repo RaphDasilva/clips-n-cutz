@@ -141,6 +141,8 @@ export default function ManagerHome() {
   const [deleteError, setDeleteError]   = useState('')
   const [deleteReason, setDeleteReason] = useState<'duplicate' | 'wrong_client' | 'wrong_amount' | 'other'>('duplicate')
   const [deleteNote, setDeleteNote]     = useState('')
+  const [notice, setNotice]             = useState<{ message: string; created_at: string; users?: { name: string } | null } | null>(null)
+  const [closingNotice, setClosingNotice] = useState(false)
 
   // Pending check-in actions
   const [resolvingStaffId, setResolvingStaffId] = useState<string | null>(null)
@@ -168,10 +170,15 @@ export default function ManagerHome() {
     if (!session) { router.replace('/login'); return }
     setUserName(session.name.split(' ')[0])
     if (!silent) setLoading(true)
-    const [todayRes, tipsRes] = await Promise.all([
+    const [todayRes, tipsRes, noticeRes] = await Promise.all([
       fetch(`/api/manager/today?date=${dateStr}`),
       fetch(`/api/manager/tips?from=${dateStr}&to=${dateStr}`),
+      fetch('/api/announcements'),
     ])
+    if (noticeRes.ok) {
+      const j = await noticeRes.json() as { notice: { message: string; created_at: string; users?: { name: string } | null } | null }
+      setNotice(j.notice)
+    }
     if (todayRes.ok) {
       const next = await todayRes.json() as TodayData
       const pendingCount = next.pendingCheckins?.length ?? 0
@@ -241,8 +248,46 @@ export default function ManagerHome() {
     }
   }
 
+  async function closeNotice() {
+    if (!confirm('Take this notice down? Staff will stop seeing it on their dashboards.')) return
+    setClosingNotice(true)
+    try {
+      const res = await fetch('/api/announcements', { method: 'DELETE' })
+      if (res.ok) setNotice(null)
+    } finally {
+      setClosingNotice(false)
+    }
+  }
+
   return (
     <div className="px-6 lg:px-10 py-8 max-w-5xl mx-auto">
+
+      {/* Notice from the owner — manager can take it down for everyone */}
+      {notice && (
+        <div className="mb-6 bg-sky-500/10 border border-sky-500/30 rounded-xl px-4 py-3.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center flex-shrink-0">
+                <svg className="w-4 h-4 text-sky-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M10.34 15.84c-.688-.06-1.386-.09-2.09-.09H7.5a4.5 4.5 0 110-9h.75c.704 0 1.402-.03 2.09-.09m0 9.18c.253.962.584 1.892.985 2.783.247.55.06 1.21-.463 1.511l-.657.38c-.551.318-1.26.117-1.527-.461a20.845 20.845 0 01-1.44-4.282m3.102.069a18.03 18.03 0 01-.59-4.59c0-1.586.205-3.124.59-4.59m0 9.18a23.848 23.848 0 018.835 2.535M10.34 6.66a23.847 23.847 0 008.835-2.535m0 0A23.74 23.74 0 0018.795 3m.38 1.125a23.91 23.91 0 011.014 5.395m-1.014 8.855c-.118.38-.245.754-.38 1.125m.38-1.125a23.91 23.91 0 001.014-5.395m0-3.46c.495.413.811 1.035.811 1.73 0 .695-.316 1.317-.811 1.73" />
+                </svg>
+              </div>
+              <div className="min-w-0">
+                <p className="text-sky-400 text-xs font-semibold uppercase tracking-wider">Notice to all staff</p>
+                <p className="text-[var(--text)] text-sm mt-1 whitespace-pre-wrap">{notice.message}</p>
+                <p className="text-[var(--text-faint)] text-[11px] mt-1.5">
+                  Posted {new Date(notice.created_at).toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Lagos' })}
+                  {notice.users?.name ? ` by ${notice.users.name}` : ''}
+                </p>
+              </div>
+            </div>
+            <button onClick={closeNotice} disabled={closingNotice}
+              className="text-[var(--text-muted)] hover:text-red-400 text-xs flex-shrink-0 disabled:opacity-40">
+              {closingNotice ? '…' : 'Take down'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Page header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">

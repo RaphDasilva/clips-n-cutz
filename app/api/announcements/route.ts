@@ -4,18 +4,20 @@ import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
 
 // Team notice board.
 //   GET    — any logged-in user: the current active notice (or null)
-//   POST   — manager/owner: { message } post a notice (replaces the old one)
-//   DELETE — manager/owner: take down the current notice
+//   POST   — owner only: { message } post a notice (replaces the old one)
+//   DELETE — owner or manager: take down the current notice
 
 async function getSession(req: NextRequest) {
   const token = req.cookies.get(SESSION_COOKIE.name)?.value
   return token ? await verifySessionToken(token) : null
 }
 
-function canPost(session: { role: string; actualRole?: string } | null): boolean {
-  const r = session?.actualRole ?? session?.role
-  return r === 'manager' || r === 'owner'
+function roleOf(session: { role: string; actualRole?: string } | null): string | undefined {
+  return session?.actualRole ?? session?.role
 }
+
+const canPost     = (s: { role: string; actualRole?: string } | null) => roleOf(s) === 'owner'
+const canTakeDown = (s: { role: string; actualRole?: string } | null) => roleOf(s) === 'owner' || roleOf(s) === 'manager'
 
 export async function GET(req: NextRequest) {
   const session = await getSession(req)
@@ -36,7 +38,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const session = await getSession(req)
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  if (!canPost(session)) return NextResponse.json({ error: 'Only the manager or owner can post notices.' }, { status: 403 })
+  if (!canPost(session)) return NextResponse.json({ error: 'Only the owner can post notices.' }, { status: 403 })
 
   const body    = await req.json()
   const message = typeof body.message === 'string' ? body.message.trim() : ''
@@ -60,7 +62,7 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   const session = await getSession(req)
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  if (!canPost(session)) return NextResponse.json({ error: 'Only the manager or owner can remove notices.' }, { status: 403 })
+  if (!canTakeDown(session)) return NextResponse.json({ error: 'Only the owner or manager can remove notices.' }, { status: 403 })
 
   const supabase = createClient()
   const { error } = await supabase.from('announcements').update({ active: false }).eq('active', true)
