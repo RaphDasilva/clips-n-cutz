@@ -13,14 +13,16 @@ Built by [LVD Labs](https://github.com/RaphDasilva) with Claude Code.
 - **Staff attendance.** Daily attendance, with a scheduled job that marks absences.
 - **Staff pay.** Commission, tips, advances, penalties and payouts.
 - **Money records.** Expenses, daily reconciliation, reports and charts for the owner.
-- **Reminders and follow-ups.** Scheduled jobs send appointment reminders and follow-up messages through Twilio.
 
 ## Tech stack
 
 - Next.js (App Router) and TypeScript
 - Supabase for the database
-- Twilio for messaging
 - Recharts for the owner's charts
+
+## Planned
+
+- Automated WhatsApp reminders and follow-up messages for clients. Not built yet.
 
 ## Run it locally
 
