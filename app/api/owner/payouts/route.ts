@@ -43,13 +43,20 @@ function weekBoundaries(dateStr: string): { start: string; end: string } {
   }
 }
 
+function isValidDateStr(d: unknown): d is string {
+  return typeof d === 'string'
+    && /^\d{4}-\d{2}-\d{2}$/.test(d)
+    && !Number.isNaN(new Date(d + 'T12:00:00').getTime())
+}
+
 // ── GET /api/owner/payouts?week=YYYY-MM-DD ───────────────────
 // Returns per-staff breakdown for the given week. If `week` is
 // omitted, defaults to the current Lagos week.
 export async function GET(req: NextRequest) {
   const supabase = createClient()
   const showDemo = await isLocalRequest()
-  const refDate  = req.nextUrl.searchParams.get('week') ?? lagosToday()
+  const weekParam = req.nextUrl.searchParams.get('week')
+  const refDate  = isValidDateStr(weekParam) ? weekParam : lagosToday()
   const { start, end } = weekBoundaries(refDate)
 
   let staffQuery = supabase
@@ -207,17 +214,32 @@ export async function GET(req: NextRequest) {
 // Body: { staffId, weekStart (YYYY-MM-DD), paidAmount?, notes? }
 // Locks in the staff's earnings for that week.
 export async function POST(req: NextRequest) {
-  const body = await req.json()
-  const staffId: string = body.staffId
-  const weekStart: string = body.weekStart
-  const paidAmount = typeof body.paidAmount === 'number' ? body.paidAmount : null
+  const body = await req.json().catch(() => ({}))
+  const staffId: string = typeof body.staffId === 'string' ? body.staffId : ''
   const notes: string | null = typeof body.notes === 'string' ? body.notes.trim() || null : null
 
-  if (!staffId || !weekStart) {
-    return NextResponse.json({ error: 'staffId and weekStart are required.' }, { status: 400 })
+  if (!staffId || !isValidDateStr(body.weekStart)) {
+    return NextResponse.json({ error: 'staffId and a valid weekStart (YYYY-MM-DD) are required.' }, { status: 400 })
   }
 
-  const { end: weekEnd } = weekBoundaries(weekStart)
+  // Always file the payment under that week's Monday, whatever day was
+  // sent. One week = one payout per staff (enforced by the database's
+  // unique staff_id + week_start rule). Before this, sending a Tuesday
+  // date created a second payout for the same week.
+  const { start: weekStart, end: weekEnd } = weekBoundaries(body.weekStart)
+
+  if (weekStart > weekBoundaries(lagosToday()).start) {
+    return NextResponse.json({ error: 'You can\'t pay a week that hasn\'t started yet.' }, { status: 400 })
+  }
+
+  // Amount actually handed over: a whole, non-negative number of Naira.
+  let paidAmount: number | null = null
+  if (body.paidAmount !== undefined && body.paidAmount !== null) {
+    if (typeof body.paidAmount !== 'number' || !Number.isInteger(body.paidAmount) || body.paidAmount < 0) {
+      return NextResponse.json({ error: 'Amount paid must be a whole number of Naira.' }, { status: 400 })
+    }
+    paidAmount = body.paidAmount
+  }
 
   // Identify the caller (the owner) for the audit trail
   const token   = req.cookies.get(SESSION_COOKIE.name)?.value
@@ -225,6 +247,17 @@ export async function POST(req: NextRequest) {
   const paidBy  = session?.actualRole === 'owner' || session?.role === 'owner' ? session.id : null
 
   const supabase = createClient()
+
+  // Only real staff accounts can be paid
+  const { data: staffUser } = await supabase
+    .from('users')
+    .select('id')
+    .eq('id', staffId)
+    .eq('role', 'staff')
+    .maybeSingle()
+  if (!staffUser) {
+    return NextResponse.json({ error: 'Staff member not found.' }, { status: 404 })
+  }
 
   // Recompute totals server-side — never trust client numbers
   const [vsRes, tipsRes, attRes, advancesRes, manualPenRes] = await Promise.all([

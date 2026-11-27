@@ -12,13 +12,34 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     return NextResponse.json({ error: 'Invalid status.' }, { status: 400 })
   }
 
+  // "Completed" only happens through Check in, which records the visit
+  // and the staff commission. Setting it by hand would hide the work.
+  if (status === 'completed') {
+    return NextResponse.json({ error: 'Use "Check in" to complete an appointment, so the visit and commission are recorded.' }, { status: 400 })
+  }
+
   const supabase = createClient()
+
+  // A checked-in appointment can't be reopened while its visit exists —
+  // otherwise it could be checked in a second time (double commission).
+  // To redo a check-in, delete the visit first; that reopens it.
+  const { data: existingVisit } = await supabase
+    .from('visits')
+    .select('id')
+    .eq('appointment_id', id)
+    .limit(1)
+    .maybeSingle()
+
+  if (existingVisit) {
+    return NextResponse.json({ error: 'This appointment is already checked in. To change it, delete the visit from today\'s list first.' }, { status: 409 })
+  }
+
   const { error } = await supabase
     .from('appointments')
     .update({ status, updated_at: new Date().toISOString() })
     .eq('id', id)
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  if (error) return NextResponse.json({ error: 'Failed to update appointment.' }, { status: 500 })
   return NextResponse.json({ success: true })
 }
 
@@ -71,11 +92,36 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   if (svErr || !services?.length) return NextResponse.json({ error: 'Could not load service data.' }, { status: 500 })
 
   const serviceById  = new Map(services.map(s => [s.id, s]))
+  if (lines.some(l => !serviceById.has(l.serviceId))) {
+    return NextResponse.json({ error: 'One of the services no longer exists. Refresh and try again.' }, { status: 400 })
+  }
   const priceFor = (l: Line) => l.priceNgn ?? serviceById.get(l.serviceId)?.price_ngn ?? 0
   const totalNgn     = lines.reduce((sum, l) => sum + priceFor(l), 0)
   const totalTipNgn  = Array.from(tipsByStaff.values()).reduce((s, n) => s + n, 0)
   const visitDate    = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' })
   const primaryStaffId = lines[0].staffId
+
+  // ── Claim the appointment before creating anything ──────────
+  // One database write flips it to 'completed' only if it isn't
+  // already. If two check-ins arrive together (double tap, two phones)
+  // only one wins; the other is refused, so one appointment can never
+  // become two visits.
+  const { data: claimed } = await supabase
+    .from('appointments')
+    .update({ status: 'completed', staff_id: primaryStaffId, updated_at: new Date().toISOString() })
+    .eq('id', id)
+    .neq('status', 'completed')
+    .select('id')
+
+  if (!claimed || claimed.length === 0) {
+    return NextResponse.json({ error: 'This appointment has already been checked in.' }, { status: 409 })
+  }
+
+  // If saving fails below, put the appointment back so it can be retried.
+  const releaseClaim = () => supabase
+    .from('appointments')
+    .update({ status: appt.status, updated_at: new Date().toISOString() })
+    .eq('id', id)
 
   const { data: visit, error: visitErr } = await supabase
     .from('visits')
@@ -91,7 +137,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     .select()
     .single() as { data: { id: string } | null; error: unknown }
 
-  if (visitErr || !visit) return NextResponse.json({ error: 'Failed to create visit record.' }, { status: 500 })
+  if (visitErr || !visit) {
+    await releaseClaim()
+    return NextResponse.json({ error: 'Failed to create visit record.' }, { status: 500 })
+  }
 
   const tipsPlaced = new Set<string>()
   const vsRows = lines.map(line => {
@@ -117,12 +166,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   })
 
   const { error: vsErr } = await supabase.from('visit_services').insert(vsRows)
-  if (vsErr) return NextResponse.json({ error: 'Failed to save services.' }, { status: 500 })
-
-  await supabase
-    .from('appointments')
-    .update({ status: 'completed', staff_id: primaryStaffId, updated_at: new Date().toISOString() })
-    .eq('id', id)
+  if (vsErr) {
+    // Don't leave a half-saved visit behind
+    await supabase.from('visits').delete().eq('id', visit.id)
+    await releaseClaim()
+    return NextResponse.json({ error: 'Failed to save services.' }, { status: 500 })
+  }
 
   const followUp = new Date()
   followUp.setDate(followUp.getDate() + 7)

@@ -131,11 +131,16 @@ export default function AppointmentsPage() {
     setUpdatingId(id)
     setStatusMenu(null)
     try {
-      await fetch(`/api/manager/appointments/${id}`, {
+      const res = await fetch(`/api/manager/appointments/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       })
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}))
+        alert(j.error ?? 'Could not update the appointment.')
+        return
+      }
       setAppts(prev => prev.map(a => a.id === id ? { ...a, status } : a))
     } finally {
       setUpdatingId(null)
@@ -290,7 +295,7 @@ export default function AppointmentsPage() {
                     </button>
                     {statusMenu === a.id && (
                       <div className="absolute right-0 top-full mt-1 bg-[var(--elevated)] border border-[var(--border-strong)] rounded-xl overflow-hidden z-10 min-w-[140px] shadow-xl">
-                        {STATUS_OPTIONS.map(opt => (
+                        {STATUS_OPTIONS.filter(opt => opt.value !== 'completed' || a.status === 'completed').map(opt => (
                           <button key={opt.value} onClick={() => updateStatus(a.id, opt.value)}
                             className={`w-full text-left px-4 py-2.5 text-sm transition-colors hover:bg-[var(--border-strong)] ${
                               a.status === opt.value ? 'text-[var(--text)] font-semibold' : 'text-[var(--text-muted)]'
