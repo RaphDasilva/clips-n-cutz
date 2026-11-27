@@ -3,7 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
 import { sendMessage } from '@/lib/messaging'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
-import { advanceWeeklyDeduction } from '@/lib/advances'
+import { allocateAdvanceRecovery } from '@/lib/advances'
 
 interface VisitServiceRow    { staff_id: string; commission_ngn: number; visits: { visit_date: string } | null }
 interface VisitServiceTipRow { staff_id: string; tip_ngn: number; visits: { visit_date: string } | null }
@@ -83,8 +83,10 @@ export async function GET(req: NextRequest) {
       .eq('week_start', start) as unknown as Promise<{ data: PayoutRow[] | null; error: unknown }>,
     supabase
       .from('staff_advances')
-      .select('staff_id, amount_ngn, repaid_ngn, weekly_cap_ngn')
-      .eq('status', 'outstanding') as unknown as Promise<{ data: { staff_id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null }[] | null; error: unknown }>,
+      .select('staff_id, amount_ngn, repaid_ngn, weekly_cap_ngn, given_at')
+      .eq('status', 'outstanding')
+      .order('given_at', { ascending: true })
+      .order('created_at', { ascending: true }) as unknown as Promise<{ data: { staff_id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null }[] | null; error: unknown }>,
     supabase
       .from('manual_penalties')
       .select('staff_id, amount_ngn')
@@ -116,11 +118,14 @@ export async function GET(req: NextRequest) {
     penaltyMap.set(r.staff_id, (penaltyMap.get(r.staff_id) ?? 0) + (r.penalty_ngn ?? 0))
   }
 
-  // Per-staff deduction for THIS week — payment plans cap how much of
-  // each advance is taken per payout.
-  const advanceMap = new Map<string, number>()
+  // Outstanding advances per staff, oldest first. The actual deduction
+  // is worked out per staff below, once we know what they earned.
+  type OutstandingAdvance = { staff_id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null }
+  const advancesByStaff = new Map<string, OutstandingAdvance[]>()
   for (const r of advanceRes.data ?? []) {
-    advanceMap.set(r.staff_id, (advanceMap.get(r.staff_id) ?? 0) + advanceWeeklyDeduction(r))
+    const list = advancesByStaff.get(r.staff_id) ?? []
+    list.push(r)
+    advancesByStaff.set(r.staff_id, list)
   }
 
   // Manual penalties active in this week, per staff.
@@ -146,6 +151,7 @@ export async function GET(req: NextRequest) {
         penalty_ngn:         paid.penalty_ngn,
         manual_penalty_ngn:  0,
         advance_ngn:         0,
+        advance_carried_ngn: 0,
         total_ngn:           paid.total_ngn,
         status:              'paid' as const,
         paid_at:             paid.paid_at,
@@ -158,8 +164,13 @@ export async function GET(req: NextRequest) {
     const tips          = tipsMap.get(s.id) ?? 0
     const penalty       = penaltyMap.get(s.id) ?? 0
     const manualPenalty = manualPenaltyMap.get(s.id) ?? 0
-    const advance       = advanceMap.get(s.id) ?? 0
-    const total         = Math.max(0, commission + tips - penalty - manualPenalty - advance)
+    // Advances can only come out of what's left after penalties —
+    // anything not covered stays owed for next week.
+    const available     = Math.max(0, commission + tips - penalty - manualPenalty)
+    const allocation    = allocateAdvanceRecovery(advancesByStaff.get(s.id) ?? [], available)
+    const advance       = allocation.reduce((sum, a) => sum + a.deduct, 0)
+    const advancePlanned = allocation.reduce((sum, a) => sum + a.planned, 0)
+    const total         = available - advance
     return {
       staffId:             s.id,
       staffName:           s.name,
@@ -169,6 +180,8 @@ export async function GET(req: NextRequest) {
       penalty_ngn:         penalty,
       manual_penalty_ngn:  manualPenalty,
       advance_ngn:         advance,
+      // Part of this week's planned advance deduction that pay couldn't cover — still owed.
+      advance_carried_ngn: advancePlanned - advance,
       total_ngn:           total,
       status:              'pending' as const,
       paid_at:             null,
@@ -237,7 +250,9 @@ export async function POST(req: NextRequest) {
       .from('staff_advances')
       .select('id, amount_ngn, repaid_ngn, weekly_cap_ngn')
       .eq('staff_id', staffId)
-      .eq('status', 'outstanding') as unknown as Promise<{ data: { id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null }[] | null; error: unknown }>,
+      .eq('status', 'outstanding')
+      .order('given_at', { ascending: true })
+      .order('created_at', { ascending: true }) as unknown as Promise<{ data: { id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null }[] | null; error: unknown }>,
     supabase
       .from('manual_penalties')
       .select('amount_ngn, reason')
@@ -254,21 +269,29 @@ export async function POST(req: NextRequest) {
   const commission       = (vsRes.data       ?? []).reduce((s, r) => s + (r.commission_ngn ?? 0), 0)
   const tips             = (tipsRes.data     ?? []).reduce((s, r) => s + (r.tip_ngn        ?? 0), 0)
   const penalty          = (attRes.data      ?? []).reduce((s, r) => s + (r.penalty_ngn    ?? 0), 0)
-  // Deduct per payment plan: capped advances only give up their weekly
-  // slice; uncapped ones are recovered in full.
-  const advances         = (advancesRes.data ?? []).map(a => ({ ...a, deduct: advanceWeeklyDeduction(a) }))
-  const advanceTotal     = advances.reduce((s, r) => s + r.deduct, 0)
   const manualPenalties  = manualPenRes.data ?? []
   const manualPenaltyTotal = manualPenalties.reduce((s, r) => s + (r.amount_ngn ?? 0), 0)
   // Sum attendance + manual penalties into the single penalty_ngn column —
   // staff_payouts has no separate slot for manual penalties.
   const totalPenalty     = penalty + manualPenaltyTotal
-  const total            = Math.max(0, commission + tips - totalPenalty - advanceTotal)
+  // Advances come out of what's left after penalties, oldest first,
+  // respecting payment plans. If the week's pay can't cover the full
+  // deduction, only what's there is recovered — the rest stays owed
+  // and is deducted from a later payout. (Previously the whole amount
+  // was marked repaid even when pay hit ₦0, silently writing it off.)
+  const available        = Math.max(0, commission + tips - totalPenalty)
+  const advances         = allocateAdvanceRecovery(advancesRes.data ?? [], available)
+  const advanceTotal     = advances.reduce((s, r) => s + r.deduct, 0)
+  const advanceCarried   = advances.reduce((s, r) => s + r.planned, 0) - advanceTotal
+  const total            = available - advanceTotal
 
   // Stash deductions in the notes so the staff WhatsApp + the payout
   // detail page show them. We can't add a column without a schema migration
   // to staff_payouts; this is the lightest-touch audit trail.
-  const advanceNote      = advanceTotal      > 0 ? `Advance deducted: ₦${advanceTotal.toLocaleString('en-NG')}` : ''
+  const advanceNote      = [
+    advanceTotal   > 0 ? `Advance deducted: ₦${advanceTotal.toLocaleString('en-NG')}` : '',
+    advanceCarried > 0 ? `Advance still owed (pay too low this week): ₦${advanceCarried.toLocaleString('en-NG')}` : '',
+  ].filter(Boolean).join(' · ')
   const manualPenaltyNote = manualPenaltyTotal > 0 ? `Manual penalties: ₦${manualPenaltyTotal.toLocaleString('en-NG')}` : ''
   const combinedNotes = [notes, manualPenaltyNote, advanceNote].filter(Boolean).join(' · ') || null
 
@@ -322,9 +345,9 @@ export async function POST(req: NextRequest) {
   }
 
   // Fire-and-forget WhatsApp / SMS to the staff member with their breakdown
-  notifyStaffPaid(supabase, staffId, data, notes, advanceTotal, manualPenaltyTotal).catch(err => console.error('Payout notify failed:', err))
+  notifyStaffPaid(supabase, staffId, data, notes, advanceTotal, manualPenaltyTotal, advanceCarried).catch(err => console.error('Payout notify failed:', err))
 
-  return NextResponse.json({ payout: data, advanceDeducted: advanceTotal, manualPenaltyDeducted: manualPenaltyTotal }, { status: 201 })
+  return NextResponse.json({ payout: data, advanceDeducted: advanceTotal, advanceCarried, manualPenaltyDeducted: manualPenaltyTotal }, { status: 201 })
 }
 
 async function notifyStaffPaid(
@@ -334,6 +357,7 @@ async function notifyStaffPaid(
   notes: string | null,
   advanceDeducted: number,
   manualPenaltyDeducted: number,
+  advanceCarried: number,
 ) {
   const { data: staff } = await supabase
     .from('users').select('name, phone').eq('id', staffId).single() as { data: { name: string; phone: string | null } | null; error: unknown }
@@ -361,6 +385,7 @@ async function notifyStaffPaid(
   if (payout.penalty_ngn > 0)        lines.push(`⚠️ Penalty:    -${fmt(payout.penalty_ngn)}`)
   if (manualPenaltyDeducted > 0)     lines.push(`   incl. manual penalty: ${fmt(manualPenaltyDeducted)}`)
   if (advanceDeducted > 0)           lines.push(`💳 Advance:    -${fmt(advanceDeducted)}`)
+  if (advanceCarried > 0)            lines.push(`   advance still owed: ${fmt(advanceCarried)} (next payout)`)
   lines.push(``)
   lines.push(`*Total paid: ${fmt(payout.paid_amount_ngn ?? payout.total_ngn)}*`)
   if (notes) lines.push(``, `Note: ${notes}`)

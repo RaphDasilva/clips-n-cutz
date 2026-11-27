@@ -18,6 +18,7 @@ interface PayoutRow {
   penalty_ngn:         number
   manual_penalty_ngn:  number
   advance_ngn:         number
+  advance_carried_ngn?: number  // planned advance deduction pay couldn't cover — still owed
   total_ngn:           number
   status:              'pending' | 'paid'
   paid_at:             string | null
@@ -236,7 +237,7 @@ export default function PayoutsPage() {
                   </p>
                 </div>
                 {row.status === 'pending' ? (
-                  <button onClick={() => openPay(row)} disabled={paying === row.staffId || row.total_ngn === 0}
+                  <button onClick={() => openPay(row)} disabled={paying === row.staffId || (row.total_ngn === 0 && row.advance_ngn === 0)}
                     className="bg-[var(--text)] text-[var(--bg)] text-xs font-semibold px-4 py-2 rounded-lg hover:opacity-90 active:scale-[0.98] transition-all disabled:opacity-40 flex-shrink-0">
                     {paying === row.staffId ? 'Saving…' : 'Mark Paid'}
                   </button>
@@ -295,6 +296,9 @@ export default function PayoutsPage() {
                 )}
                 {payTarget.advance_ngn > 0 && (
                   <div className="flex justify-between"><span className="text-[var(--text-muted)]">Advance deducted</span><span className="text-amber-400 tabular-nums">-{fmtNaira(payTarget.advance_ngn)}</span></div>
+                )}
+                {(payTarget.advance_carried_ngn ?? 0) > 0 && (
+                  <div className="flex justify-between"><span className="text-[var(--text-muted)]">Advance still owed (carried to next week)</span><span className="text-[var(--text-muted)] tabular-nums">{fmtNaira(payTarget.advance_carried_ngn ?? 0)}</span></div>
                 )}
                 <div className="flex justify-between pt-2 border-t border-[var(--border)]"><span className="text-[var(--text)] font-semibold">Computed Total</span><span className="text-[var(--accent)] font-bold tabular-nums">{fmtNaira(payTarget.total_ngn)}</span></div>
               </div>

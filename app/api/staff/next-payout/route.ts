@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
-import { advanceRemaining, advanceWeeklyDeduction } from '@/lib/advances'
+import { advanceRemaining, allocateAdvanceRecovery } from '@/lib/advances'
 
 // Staff view — what they're due this Sunday and the last few
 // weeks of paid history.
@@ -61,7 +61,8 @@ export async function GET(req: NextRequest) {
       .select('id, amount_ngn, repaid_ngn, weekly_cap_ngn, reason, given_at')
       .eq('staff_id', staffId)
       .eq('status', 'outstanding')
-      .order('given_at', { ascending: false }) as unknown as Promise<{ data: { id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null; reason: string | null; given_at: string }[] | null; error: unknown }>,
+      .order('given_at', { ascending: true })
+      .order('created_at', { ascending: true }) as unknown as Promise<{ data: { id: string; amount_ngn: number; repaid_ngn: number; weekly_cap_ngn: number | null; reason: string | null; given_at: string }[] | null; error: unknown }>,
     supabase
       .from('manual_penalties')
       .select('id, amount_ngn, reason, given_at')
@@ -75,17 +76,21 @@ export async function GET(req: NextRequest) {
   const commission         = (vsRes.data     ?? []).reduce((s, r) => s + (r.commission_ngn ?? 0), 0)
   const tips               = (visitsRes.data ?? []).reduce((s, r) => s + (r.tip_ngn        ?? 0), 0)
   const penalty            = (attRes.data    ?? []).reduce((s, r) => s + (r.penalty_ngn    ?? 0), 0)
-  // This week's deduction respects payment plans; remaining_ngn tells the
-  // staff member what is still owed overall.
-  const advances = (advancesRes.data ?? []).map(a => ({
-    ...a,
-    remaining_ngn: advanceRemaining(a),
-    this_week_ngn: advanceWeeklyDeduction(a),
-  }))
-  const advanceTotal       = advances.reduce((s, r) => s + r.this_week_ngn, 0)
   const manualPenalties    = manualPenRes.data ?? []
   const manualPenaltyTotal = manualPenalties.reduce((s, r) => s + (r.amount_ngn ?? 0), 0)
-  const total              = Math.max(0, commission + tips - penalty - manualPenaltyTotal - advanceTotal)
+  // Same rule as the owner's payout (lib/advances.ts): advances come out
+  // of what's left after penalties, oldest first, and anything not
+  // covered stays owed. remaining_ngn = still owed overall.
+  const available = Math.max(0, commission + tips - penalty - manualPenaltyTotal)
+  const advances  = allocateAdvanceRecovery(advancesRes.data ?? [], available)
+    .map(a => ({
+      ...a,
+      remaining_ngn: advanceRemaining(a),
+      this_week_ngn: a.deduct,
+    }))
+    .reverse() // newest first for display, as before
+  const advanceTotal       = advances.reduce((s, r) => s + r.this_week_ngn, 0)
+  const total              = available - advanceTotal
 
   return NextResponse.json({
     weekStart, weekEnd,
