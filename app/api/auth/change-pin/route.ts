@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { hashPIN } from '@/lib/auth'
-import { getRequestSession } from '@/lib/auth-server'
+import { getRequestSession, signSessionToken, SESSION_COOKIE } from '@/lib/auth-server'
 import { checkPINWithLockout, type PinLockUser } from '@/lib/pin-lockout'
+import { pinProblem } from '@/lib/pin-rules'
+import { logAudit } from '@/lib/audit'
 
 // Self-service PIN change. The account being changed is ALWAYS the
 // logged-in user (from the signed cookie) — any userId the browser
@@ -22,8 +24,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'All fields are required.' }, { status: 400 })
   }
 
-  if (!/^\d{4}$/.test(newPIN)) {
-    return NextResponse.json({ error: 'New PIN must be exactly 4 digits.' }, { status: 400 })
+  const pinErr = pinProblem(newPIN)
+  if (pinErr) {
+    return NextResponse.json({ error: pinErr }, { status: 400 })
   }
 
   if (currentPIN === newPIN) {
@@ -37,9 +40,9 @@ export async function POST(req: NextRequest) {
 
   const { data: user, error } = await supabase
     .from('users')
-    .select('id, pin_hash, failed_pin_attempts, pin_locked_until, is_active')
+    .select('id, name, pin_hash, failed_pin_attempts, pin_locked_until, is_active, must_change_pin')
     .eq('id', session.id)
-    .single() as { data: (PinLockUser & { is_active: boolean }) | null; error: unknown }
+    .single() as { data: (PinLockUser & { name: string; is_active: boolean; must_change_pin: boolean }) | null; error: unknown }
 
   if (error || !user) {
     return NextResponse.json({ error: 'User not found.' }, { status: 404 })
@@ -64,5 +67,21 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Failed to save new PIN. Try again.' }, { status: 500 })
   }
 
-  return NextResponse.json({ success: true })
+  await logAudit(supabase, session, {
+    action:    'security.pin_changed',
+    staffId:   user.id,
+    staffName: user.name,
+    summary:   user.must_change_pin
+      ? `${user.name} replaced the starting PIN with their own`
+      : `${user.name} changed their PIN`,
+  })
+
+  // The "must change PIN" mark lives inside the login cookie too —
+  // re-issue it so the server stops blocking this person straight away.
+  const res = NextResponse.json({ success: true })
+  res.cookies.set({
+    ...SESSION_COOKIE,
+    value: await signSessionToken({ ...session, mustChangePIN: false }),
+  })
+  return res
 }

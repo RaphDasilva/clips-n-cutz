@@ -42,9 +42,12 @@ export default function StaffBookPage() {
   const [success, setSuccess]       = useState(false)
 
   useEffect(() => {
-    fetch('/api/manager/services')
-      .then(r => r.json())
+    // Public active-service list (same one the customer booking page
+    // uses) — the manager's list is manager-only, so staff got a 403.
+    fetch('/api/public/services')
+      .then(r => r.ok ? r.json() : { services: [] })
       .then(j => setServices(j.services ?? []))
+      .catch(() => setError('Could not load services. Check your connection and refresh.'))
       .finally(() => setLoading(false))
   }, [])
 

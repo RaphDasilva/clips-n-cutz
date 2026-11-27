@@ -36,8 +36,10 @@ export async function POST(req: NextRequest) {
     .select('*')
     .in('id', serviceIds) as { data: Service[] | null; error: unknown }
 
-  if (!services?.length) {
-    return NextResponse.json({ error: 'Could not load service data.' }, { status: 500 })
+  // Every chosen service must exist and still be on the menu
+  const uniqueIds = new Set(serviceIds)
+  if (!services?.length || services.length !== uniqueIds.size || services.some(s => !s.is_active)) {
+    return NextResponse.json({ error: 'One of the chosen services is no longer available. Refresh and try again.' }, { status: 400 })
   }
 
   // Upsert client by phone

@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     name:          session.name,
     phone:         session.phone,
     role:          target,
-    mustChangePIN: false,
+    mustChangePIN: session.mustChangePIN, // never let a role switch skip the PIN change
     actualRole,
   }
 

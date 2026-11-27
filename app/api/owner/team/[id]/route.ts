@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { hashPIN } from '@/lib/auth'
+import { pinProblem } from '@/lib/pin-rules'
 import { getRequestSession } from '@/lib/auth-server'
 import { logAudit } from '@/lib/audit'
 
@@ -27,7 +28,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 
   if (body.action === 'reset-pin') {
     const pin = (body.pin ?? '').trim() as string
-    if (!/^\d{4}$/.test(pin)) return NextResponse.json({ error: 'PIN must be 4 digits.' }, { status: 400 })
+    const pinErr = pinProblem(pin)
+    if (pinErr) return NextResponse.json({ error: pinErr }, { status: 400 })
     const pinHash = await hashPIN(pin)
     const { error } = await supabase.from('users').update({ pin_hash: pinHash, must_change_pin: true }).eq('id', id)
     if (error) return NextResponse.json({ error: 'Failed to reset PIN.' }, { status: 500 })

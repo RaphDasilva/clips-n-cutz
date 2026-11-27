@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { hashPIN } from '@/lib/auth'
+import { pinProblem } from '@/lib/pin-rules'
 import { getRequestSession } from '@/lib/auth-server'
 import { logAudit } from '@/lib/audit'
 import type { User } from '@/types/database'
@@ -30,8 +31,9 @@ export async function POST(req: NextRequest) {
   if (!name || !phone || !pin) {
     return NextResponse.json({ error: 'Name, phone number, and PIN are required.' }, { status: 400 })
   }
-  if (!/^\d{4}$/.test(pin)) {
-    return NextResponse.json({ error: 'PIN must be exactly 4 digits.' }, { status: 400 })
+  const pinErr = pinProblem(pin)
+  if (pinErr) {
+    return NextResponse.json({ error: pinErr }, { status: 400 })
   }
 
   const supabase = createClient()

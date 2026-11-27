@@ -18,7 +18,7 @@ export type AuditAction =
   | 'staff.off_days' | 'staff.sunday_grace' | 'staff.categories'
   | 'visit.delete'
   | 'bank.change'
-  | 'security.lockout'
+  | 'security.lockout' | 'security.pin_changed'
 
 export interface AuditEntry {
   action:     AuditAction

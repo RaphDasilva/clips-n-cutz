@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { getRequestSession } from '@/lib/auth-server'
 import { logAudit } from '@/lib/audit'
 import { hashPIN } from '@/lib/auth'
+import { pinProblem } from '@/lib/pin-rules'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
 import type { User } from '@/types/database'
 
@@ -69,11 +70,9 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  if (!/^\d{4}$/.test(pin)) {
-    return NextResponse.json(
-      { error: 'PIN must be exactly 4 digits.' },
-      { status: 400 }
-    )
+  const pinErr = pinProblem(pin)
+  if (pinErr) {
+    return NextResponse.json({ error: pinErr }, { status: 400 })
   }
 
   const supabase = createClient()
