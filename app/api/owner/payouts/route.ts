@@ -4,6 +4,7 @@ import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
 import { sendMessage } from '@/lib/messaging'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
 import { allocateAdvanceRecovery } from '@/lib/advances'
+import { logAudit, naira, fmtDay } from '@/lib/audit'
 
 interface VisitServiceRow    { staff_id: string; commission_ngn: number; visits: { visit_date: string } | null }
 interface VisitServiceTipRow { staff_id: string; tip_ngn: number; visits: { visit_date: string } | null }
@@ -41,6 +42,30 @@ function weekBoundaries(dateStr: string): { start: string; end: string } {
     start: monday.toISOString().slice(0, 10),
     end:   sunday.toISOString().slice(0, 10),
   }
+}
+
+// The first week after `weekEnd` that this staff member hasn't been
+// paid for yet — where a carried-over penalty should land so it is
+// actually deducted (a week that's already paid is locked).
+async function firstUnpaidWeekAfter(
+  supabase: ReturnType<typeof createClient>,
+  staffId:  string,
+  weekEnd:  string,
+): Promise<string> {
+  const d = new Date(weekEnd + 'T12:00:00Z')
+  d.setUTCDate(d.getUTCDate() + 1)               // the Monday after
+  let monday = d.toISOString().slice(0, 10)
+  const { data } = await supabase
+    .from('staff_payouts')
+    .select('week_start')
+    .eq('staff_id', staffId)
+    .gte('week_start', monday) as { data: { week_start: string }[] | null }
+  const paid = new Set((data ?? []).map(r => r.week_start))
+  for (let i = 0; i < 52 && paid.has(monday); i++) {
+    d.setUTCDate(d.getUTCDate() + 7)
+    monday = d.toISOString().slice(0, 10)
+  }
+  return monday
 }
 
 function isValidDateStr(d: unknown): d is string {
@@ -159,6 +184,7 @@ export async function GET(req: NextRequest) {
         manual_penalty_ngn:  0,
         advance_ngn:         0,
         advance_carried_ngn: 0,
+        penalty_carried_ngn: 0,
         total_ngn:           paid.total_ngn,
         status:              'paid' as const,
         paid_at:             paid.paid_at,
@@ -174,6 +200,8 @@ export async function GET(req: NextRequest) {
     // Advances can only come out of what's left after penalties —
     // anything not covered stays owed for next week.
     const available     = Math.max(0, commission + tips - penalty - manualPenalty)
+    // Penalties bigger than the week's pay — carried to next week when marked paid
+    const penaltyCarried = Math.max(0, penalty + manualPenalty - commission - tips)
     const allocation    = allocateAdvanceRecovery(advancesByStaff.get(s.id) ?? [], available)
     const advance       = allocation.reduce((sum, a) => sum + a.deduct, 0)
     const advancePlanned = allocation.reduce((sum, a) => sum + a.planned, 0)
@@ -189,6 +217,7 @@ export async function GET(req: NextRequest) {
       advance_ngn:         advance,
       // Part of this week's planned advance deduction that pay couldn't cover — still owed.
       advance_carried_ngn: advancePlanned - advance,
+      penalty_carried_ngn: penaltyCarried,
       total_ngn:           total,
       status:              'pending' as const,
       paid_at:             null,
@@ -313,6 +342,9 @@ export async function POST(req: NextRequest) {
   // and is deducted from a later payout. (Previously the whole amount
   // was marked repaid even when pay hit ₦0, silently writing it off.)
   const available        = Math.max(0, commission + tips - totalPenalty)
+  // Penalties the week's pay can't cover. Carried into the next unpaid
+  // week as a manual penalty (below) instead of disappearing.
+  const penaltyCarry     = Math.max(0, totalPenalty - commission - tips)
   const advances         = allocateAdvanceRecovery(advancesRes.data ?? [], available)
   const advanceTotal     = advances.reduce((s, r) => s + r.deduct, 0)
   const advanceCarried   = advances.reduce((s, r) => s + r.planned, 0) - advanceTotal
@@ -326,7 +358,8 @@ export async function POST(req: NextRequest) {
     advanceCarried > 0 ? `Advance still owed (pay too low this week): ₦${advanceCarried.toLocaleString('en-NG')}` : '',
   ].filter(Boolean).join(' · ')
   const manualPenaltyNote = manualPenaltyTotal > 0 ? `Manual penalties: ₦${manualPenaltyTotal.toLocaleString('en-NG')}` : ''
-  const combinedNotes = [notes, manualPenaltyNote, advanceNote].filter(Boolean).join(' · ') || null
+  const penaltyCarryNote = penaltyCarry > 0 ? `Penalties more than pay — ₦${penaltyCarry.toLocaleString('en-NG')} carried to next week` : ''
+  const combinedNotes = [notes, manualPenaltyNote, advanceNote, penaltyCarryNote].filter(Boolean).join(' · ') || null
 
   const { data, error } = await supabase
     .from('staff_payouts')
@@ -377,10 +410,46 @@ export async function POST(req: NextRequest) {
       .eq('id', a.id)
   }
 
-  // Fire-and-forget WhatsApp / SMS to the staff member with their breakdown
-  notifyStaffPaid(supabase, staffId, data, notes, advanceTotal, manualPenaltyTotal, advanceCarried).catch(err => console.error('Payout notify failed:', err))
+  // ── Carry leftover penalties into the next unpaid week ──────
+  // Linked to this payout: unmarking it removes the carried penalty
+  // automatically (ON DELETE CASCADE, migration 031).
+  const weekLabel = `${fmtDay(weekStart)} – ${fmtDay(weekEnd)}`
+  let carriedTo: string | null = null
+  if (penaltyCarry > 0) {
+    const target = await firstUnpaidWeekAfter(supabase, staffId, weekEnd)
+    const { error: carryErr } = await supabase.from('manual_penalties').insert({
+      staff_id:               staffId,
+      amount_ngn:             penaltyCarry,
+      reason:                 `Carried over: penalties were more than pay for the week of ${weekLabel}`,
+      given_at:               target,
+      given_by:               session?.id ?? null,
+      carried_from_payout_id: data.id,
+    })
+    if (carryErr) console.error('Penalty carry-over failed (has migration 031 been run?):', carryErr.message)
+    else carriedTo = target
+  }
 
-  return NextResponse.json({ payout: data, advanceDeducted: advanceTotal, advanceCarried, manualPenaltyDeducted: manualPenaltyTotal }, { status: 201 })
+  const handedOver = paidAmount ?? total
+  await logAudit(supabase, session, {
+    action:  'payout.paid',
+    staffId,
+    summary: `Marked paid ${naira(handedOver)} for the week of ${weekLabel}`
+      + (handedOver !== total ? ` (system worked out ${naira(total)})` : '')
+      + (carriedTo ? ` — ${naira(penaltyCarry)} penalties carried to the week of ${fmtDay(carriedTo)}` : ''),
+    details: {
+      payoutId: data.id, weekStart, weekEnd,
+      commission_ngn: commission, tips_ngn: tips, penalty_ngn: totalPenalty,
+      advance_ngn: advanceTotal, advance_still_owed_ngn: advanceCarried,
+      penalty_carried_ngn: carriedTo ? penaltyCarry : 0,
+      computed_total_ngn: total, paid_amount_ngn: handedOver,
+    },
+    flagged: handedOver !== total,
+  })
+
+  // Fire-and-forget WhatsApp / SMS to the staff member with their breakdown
+  notifyStaffPaid(supabase, staffId, data, notes, advanceTotal, manualPenaltyTotal, advanceCarried, carriedTo ? penaltyCarry : 0).catch(err => console.error('Payout notify failed:', err))
+
+  return NextResponse.json({ payout: data, advanceDeducted: advanceTotal, advanceCarried, penaltyCarried: carriedTo ? penaltyCarry : 0, manualPenaltyDeducted: manualPenaltyTotal }, { status: 201 })
 }
 
 async function notifyStaffPaid(
@@ -391,6 +460,7 @@ async function notifyStaffPaid(
   advanceDeducted: number,
   manualPenaltyDeducted: number,
   advanceCarried: number,
+  penaltyCarried: number,
 ) {
   const { data: staff } = await supabase
     .from('users').select('name, phone').eq('id', staffId).single() as { data: { name: string; phone: string | null } | null; error: unknown }
@@ -419,6 +489,7 @@ async function notifyStaffPaid(
   if (manualPenaltyDeducted > 0)     lines.push(`   incl. manual penalty: ${fmt(manualPenaltyDeducted)}`)
   if (advanceDeducted > 0)           lines.push(`💳 Advance:    -${fmt(advanceDeducted)}`)
   if (advanceCarried > 0)            lines.push(`   advance still owed: ${fmt(advanceCarried)} (next payout)`)
+  if (penaltyCarried > 0)            lines.push(`   penalty carried to next week: ${fmt(penaltyCarried)} (penalties were more than pay)`)
   lines.push(``)
   lines.push(`*Total paid: ${fmt(payout.paid_amount_ngn ?? payout.total_ngn)}*`)
   if (notes) lines.push(``, `Note: ${notes}`)

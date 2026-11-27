@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getRequestSession } from '@/lib/auth-server'
+import { logAudit } from '@/lib/audit'
 import { hashPIN } from '@/lib/auth'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
 import type { User } from '@/types/database'
@@ -110,5 +112,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Failed to create staff account.' }, { status: 500 })
   }
 
+  await logAudit(supabase, await getRequestSession(req), {
+    action:  'staff.add',
+    staffId: newStaff.id, staffName: newStaff.name,
+    summary: `Added staff member ${newStaff.name} (${newStaff.phone})`,
+  })
   return NextResponse.json({ staff: newStaff }, { status: 201 })
 }

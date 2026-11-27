@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useClientMask } from '@/lib/demo-mode'
+import { ActivityLog } from '@/components/activity-log'
 
 interface DeletionEntry {
   id:             string
@@ -37,7 +38,7 @@ function fmtDateTime(iso: string) {
   })
 }
 
-export default function DeletionsPage() {
+function DeletedVisits() {
   const mask = useClientMask()
   const [filter, setFilter]       = useState<'all' | 'unack'>('all')
   const [items, setItems]         = useState<DeletionEntry[]>([])
@@ -46,7 +47,7 @@ export default function DeletionsPage() {
 
   const load = useCallback(async (mode: 'all' | 'unack') => {
     setLoading(true)
-    const res = await fetch(`/api/owner/deletions${mode === 'unack' ? '?unack=true' : ''}&limit=200`)
+    const res = await fetch(`/api/owner/deletions?limit=200${mode === 'unack' ? '&unack=true' : ''}`)
     if (res.ok) {
       const j = await res.json() as { deletions: DeletionEntry[] }
       setItems(j.deletions ?? [])
@@ -71,12 +72,11 @@ export default function DeletionsPage() {
   }
 
   return (
-    <div className="px-6 lg:px-10 py-8 max-w-5xl mx-auto">
+    <div>
 
       <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-6">
         <div>
-          <h1 className="text-[var(--text)] text-2xl font-bold tracking-tight">Deletion Audit</h1>
-          <p className="text-[var(--text-dim)] text-sm mt-1">Every walk-in the manager has removed, with reason.</p>
+          <p className="text-[var(--text-dim)] text-sm">Every walk-in the manager has removed, with reason.</p>
         </div>
         <div className="flex items-center gap-1 bg-[var(--card)] border border-[var(--border)] rounded-xl p-1">
           {(['all', 'unack'] as const).map(opt => (
@@ -182,6 +182,37 @@ export default function DeletionsPage() {
           })}
         </div>
       )}
+    </div>
+  )
+}
+
+// ── Audit page: change history + deleted visits ──────────────
+export default function AuditPage() {
+  const [tab, setTab] = useState<'history' | 'deleted'>('history')
+
+  return (
+    <div className="px-6 lg:px-10 py-8 max-w-5xl mx-auto">
+      <div className="mb-6">
+        <h1 className="text-[var(--text)] text-2xl font-bold tracking-tight">Audit</h1>
+        <p className="text-[var(--text-dim)] text-sm mt-1">
+          Who changed what — attendance, penalties, advances, payouts, staff accounts and bank details.
+        </p>
+      </div>
+
+      <div className="flex items-center gap-1 bg-[var(--card)] border border-[var(--border)] rounded-xl p-1 mb-6 w-fit">
+        {([['history', 'Change history'], ['deleted', 'Deleted visits']] as const).map(([key, label]) => (
+          <button key={key} onClick={() => setTab(key)}
+            className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
+              tab === key
+                ? 'bg-[var(--text)] text-[var(--bg)]'
+                : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--elevated)]'
+            }`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'history' ? <ActivityLog /> : <DeletedVisits />}
     </div>
   )
 }

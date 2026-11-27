@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getRequestSession } from '@/lib/auth-server'
+import { logAudit, naira, fmtDay } from '@/lib/audit'
 
 // Unmark a payout — used if the owner accidentally records a
 // payment or wants to re-do it. The locked-in figures are lost;
@@ -9,15 +11,15 @@ import { createClient } from '@/lib/supabase/server'
 // first (repaid amount reduced, status back to 'outstanding'), so the
 // re-done payout deducts it again. Without this, unmarking a payout
 // would silently forgive the advance.
-export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
   const supabase = createClient()
 
   const { data: payout } = await supabase
     .from('staff_payouts')
-    .select('id')
+    .select('id, staff_id, week_start, week_end, total_ngn, paid_amount_ngn, paid_at')
     .eq('id', id)
-    .maybeSingle() as { data: { id: string } | null }
+    .maybeSingle() as { data: { id: string; staff_id: string; week_start: string; week_end: string; total_ngn: number; paid_amount_ngn: number | null; paid_at: string } | null }
 
   if (!payout) {
     return NextResponse.json({ error: 'Payout not found.' }, { status: 404 })
@@ -71,5 +73,13 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   if (error) {
     return NextResponse.json({ error: 'Failed to unmark payout.' }, { status: 500 })
   }
+
+  await logAudit(supabase, await getRequestSession(req), {
+    action:  'payout.unmark',
+    staffId: payout.staff_id,
+    summary: `Unmarked the ${naira(payout.paid_amount_ngn ?? payout.total_ngn)} payout for the week of ${fmtDay(payout.week_start)} – ${fmtDay(payout.week_end)}`,
+    details: { ...payout, advance_repayments_reversed: (repayments ?? []).length },
+    flagged: true,
+  })
   return NextResponse.json({ success: true, advancesRestored: (repayments ?? []).length })
 }

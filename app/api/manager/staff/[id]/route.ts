@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { hashPIN } from '@/lib/auth'
+import { getRequestSession } from '@/lib/auth-server'
+import { logAudit } from '@/lib/audit'
+
+const DAY_NAMES = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
+const dayList = (d: number[]) => d.length ? d.slice().sort().map(n => DAY_NAMES[n]).join(', ') : 'none'
 
 interface Params {
   params: Promise<{ id: string }>
@@ -10,8 +15,21 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   const { id } = await params
   const body = await req.json()
   const action: string = body.action ?? ''
+  const session = await getRequestSession(req)
 
   const supabase = createClient()
+
+  // The manager can only manage STAFF accounts — never the owner's or
+  // another manager's (that would let a manager reset the owner's PIN).
+  const { data: target } = await supabase
+    .from('users')
+    .select('id, name, role, off_days')
+    .eq('id', id)
+    .maybeSingle() as { data: { id: string; name: string; role: string; off_days: number[] | null } | null }
+
+  if (!target || target.role !== 'staff') {
+    return NextResponse.json({ error: 'Staff member not found.' }, { status: 404 })
+  }
 
   // action: "toggle" — flip is_active
   if (action === 'toggle') {
@@ -34,6 +52,12 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       return NextResponse.json({ error: 'Failed to update status.' }, { status: 500 })
     }
 
+    await logAudit(supabase, session, {
+      action:  user.is_active ? 'staff.deactivate' : 'staff.activate',
+      staffId: id, staffName: target.name,
+      summary: user.is_active ? `Deactivated ${target.name}'s account` : `Re-activated ${target.name}'s account`,
+      flagged: true,
+    })
     return NextResponse.json({ success: true, is_active: !user.is_active })
   }
 
@@ -58,6 +82,13 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     if (error) {
       return NextResponse.json({ error: 'Failed to reset PIN.' }, { status: 500 })
     }
+
+    await logAudit(supabase, session, {
+      action:  'staff.reset_pin',
+      staffId: id, staffName: target.name,
+      summary: `Reset ${target.name}'s PIN`,
+      flagged: true,
+    })
 
     return NextResponse.json({ success: true })
   }
@@ -85,6 +116,12 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       }
     }
 
+    await logAudit(supabase, session, {
+      action:  'staff.categories',
+      staffId: id, staffName: target.name,
+      summary: `Set ${target.name}'s services to: ${categories.length ? categories.join(', ') : 'all'}`,
+      details: { categories },
+    })
     return NextResponse.json({ success: true, categories })
   }
 
@@ -104,6 +141,12 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       .eq('id', id)
 
     if (error) return NextResponse.json({ error: 'Failed to update.' }, { status: 500 })
+    await logAudit(supabase, session, {
+      action:  'staff.sunday_grace',
+      staffId: id, staffName: target.name,
+      summary: `${!user.sunday_grace ? 'Gave' : 'Removed'} ${target.name}'s Sunday late-arrival grace (until 1:30pm)`,
+      flagged: true,
+    })
     return NextResponse.json({ success: true, sunday_grace: !user.sunday_grace })
   }
 
@@ -119,6 +162,14 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       .eq('id', id)
 
     if (error) return NextResponse.json({ error: 'Failed to update off days.' }, { status: 500 })
+    await logAudit(supabase, session, {
+      action:  'staff.off_days',
+      staffId: id, staffName: target.name,
+      summary: `Changed ${target.name}'s days off from ${dayList(target.off_days ?? [])} to ${dayList(offDays)}`,
+      details: { before: target.off_days ?? [], after: offDays },
+      // Days off skip the automatic "absent" marking, so changes matter.
+      flagged: true,
+    })
     return NextResponse.json({ success: true, off_days: offDays })
   }
 

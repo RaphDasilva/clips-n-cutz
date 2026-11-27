@@ -91,6 +91,8 @@ export async function GET(req: NextRequest) {
     .reverse() // newest first for display, as before
   const advanceTotal       = advances.reduce((s, r) => s + r.this_week_ngn, 0)
   const total              = available - advanceTotal
+  // Penalties bigger than this week's pay carry into next week at payout
+  const penaltyCarry       = Math.max(0, penalty + manualPenaltyTotal - commission - tips)
 
   return NextResponse.json({
     weekStart, weekEnd,
@@ -100,6 +102,7 @@ export async function GET(req: NextRequest) {
       penalty_ngn:        penalty,
       manual_penalty_ngn: manualPenaltyTotal,
       advance_ngn:        advanceTotal,
+      penalty_carry_ngn:  penaltyCarry,
       total_ngn:          total,
       alreadyPaid:        paidThisWeekRes.data ?? null,
     },

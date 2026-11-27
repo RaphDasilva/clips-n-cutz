@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
+import { logAudit, naira } from '@/lib/audit'
 
 interface PenaltyRow {
   id:          string
@@ -87,5 +88,12 @@ export async function POST(req: NextRequest) {
     .single() as { data: { id: string; staff_id: string; amount_ngn: number; reason: string; given_at: string; status: string } | null; error: { message: string } | null }
 
   if (error || !data) return NextResponse.json({ error: 'Failed to record penalty.' }, { status: 500 })
+
+  await logAudit(supabase, session, {
+    action:  'penalty.add',
+    staffId,
+    summary: `Gave a ${naira(data.amount_ngn)} penalty: "${reason}"`,
+    details: { penaltyId: data.id, amount_ngn: data.amount_ngn, reason, given_at: data.given_at },
+  })
   return NextResponse.json({ penalty: data }, { status: 201 })
 }

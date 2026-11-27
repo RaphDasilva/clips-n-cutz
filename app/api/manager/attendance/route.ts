@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { isWithinPenaltyGrace } from '@/lib/attendance'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
+import { getRequestSession } from '@/lib/auth-server'
+import { logAudit, naira, fmtDay } from '@/lib/audit'
 
 // Penalty rules:
 // Mon-Sat: opens 9am, grace until 9:30am
@@ -109,21 +111,51 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({ date, staff: result, pending })
 }
 
-export async function POST(req: NextRequest) {
-  const body    = await req.json()
-  const action  = (body.action ?? '') as string
-  const staffId = (body.staffId ?? '').trim() as string
-  const date    = (body.date    ?? '').trim() as string
+const STATUS_LABEL: Record<string, string> = { on_time: 'on time', late: 'late', absent: 'absent' }
 
-  if (!staffId || !date) {
-    return NextResponse.json({ error: 'staffId and date are required.' }, { status: 400 })
+function describe(rec: { checked_in_at: string | null; status: string; penalty_ngn: number } | null): string {
+  if (!rec) return 'no record'
+  const time = rec.checked_in_at ? ` ${rec.checked_in_at.slice(0, 5)}` : ''
+  const fine = rec.penalty_ngn > 0 ? `, ${naira(rec.penalty_ngn)} fine` : ''
+  return `${STATUS_LABEL[rec.status] ?? rec.status}${time}${fine}`
+}
+
+export async function POST(req: NextRequest) {
+  const session = await getRequestSession(req)
+  const body    = await req.json().catch(() => ({}))
+  const action  = String(body.action ?? '')
+  const staffId = String(body.staffId ?? '').trim()
+  const date    = String(body.date    ?? '').trim()
+
+  if (!staffId || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return NextResponse.json({ error: 'staffId and a valid date are required.' }, { status: 400 })
   }
 
   const supabase = createClient()
+  const today    = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' })
+
+  // Staff details come from the database, not the browser
+  const { data: staff } = await supabase
+    .from('users')
+    .select('id, name, role, sunday_grace')
+    .eq('id', staffId)
+    .maybeSingle() as { data: { id: string; name: string; role: string; sunday_grace: boolean } | null }
+
+  if (!staff || staff.role !== 'staff') {
+    return NextResponse.json({ error: 'Staff member not found.' }, { status: 404 })
+  }
+  const sundayGrace = Boolean(staff.sunday_grace)
+
+  // What was there before — for the change history
+  const { data: before } = await supabase
+    .from('attendance')
+    .select('checked_in_at, status, penalty_ngn')
+    .eq('staff_id', staffId)
+    .eq('date', date)
+    .maybeSingle() as { data: { checked_in_at: string | null; status: string; penalty_ngn: number } | null }
 
   // ── Confirm: record exact Lagos time when manager taps Confirm ──
   if (action === 'confirm') {
-    const sundayGrace = Boolean(body.sundayGrace)
     const checkedInAt = lagosTimeNow()
     const computed    = calcPenalty(checkedInAt, date, sundayGrace)
     const penalty     = isWithinPenaltyGrace(date) ? 0 : computed
@@ -136,13 +168,24 @@ export async function POST(req: NextRequest) {
         { onConflict: 'staff_id,date' }
       )
 
-    if (attError) return NextResponse.json({ error: attError.message }, { status: 500 })
+    if (attError) return NextResponse.json({ error: 'Failed to save attendance.' }, { status: 500 })
 
     await supabase
       .from('checkin_requests')
       .update({ status: 'confirmed' })
       .eq('staff_id', staffId)
       .eq('date', date)
+
+    const after = { checked_in_at: checkedInAt, status, penalty_ngn: penalty }
+    await logAudit(supabase, session, {
+      action:    before ? 'attendance.edit' : 'attendance.confirm',
+      staffId,   staffName: staff.name,
+      summary:   before
+        ? `Confirmed check-in for ${staff.name} on ${fmtDay(date)}, replacing "${describe(before)}" with "${describe(after)}"`
+        : `Confirmed ${staff.name}'s check-in${date !== today ? ` for ${fmtDay(date)}` : ''}: ${describe(after)}`,
+      details:   { date, before, after },
+      flagged:   Boolean(before) || date !== today,
+    })
 
     return NextResponse.json({ success: true, checked_in_at: checkedInAt, status, penalty_ngn: penalty })
   }
@@ -155,13 +198,23 @@ export async function POST(req: NextRequest) {
       .eq('staff_id', staffId)
       .eq('date', date)
 
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+    if (error) return NextResponse.json({ error: 'Failed to dismiss.' }, { status: 500 })
+
+    await logAudit(supabase, session, {
+      action:  'attendance.dismiss',
+      staffId, staffName: staff.name,
+      summary: `Dismissed ${staff.name}'s check-in request${date !== today ? ` for ${fmtDay(date)}` : ''}`,
+      details: { date },
+    })
     return NextResponse.json({ success: true })
   }
 
   // ── Manual entry: manager types time directly ──
-  const checkedInAt = (body.checkedInAt ?? null) as string | null
-  const sundayGrace = Boolean(body.sundayGrace)
+  const rawTime     = body.checkedInAt
+  const checkedInAt = rawTime === null || rawTime === undefined || rawTime === '' ? null : String(rawTime)
+  if (checkedInAt !== null && !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(checkedInAt)) {
+    return NextResponse.json({ error: 'Enter the time as HH:MM.' }, { status: 400 })
+  }
   const computed    = calcPenalty(checkedInAt, date, sundayGrace)
   const penalty     = isWithinPenaltyGrace(date) ? 0 : computed
   const status      = calcStatus(checkedInAt, computed)
@@ -173,6 +226,19 @@ export async function POST(req: NextRequest) {
       { onConflict: 'staff_id,date' }
     )
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  if (error) return NextResponse.json({ error: 'Failed to save attendance.' }, { status: 500 })
+
+  const after = { checked_in_at: checkedInAt, status, penalty_ngn: penalty }
+  await logAudit(supabase, session, {
+    action:  before ? 'attendance.edit' : 'attendance.record',
+    staffId, staffName: staff.name,
+    summary: before
+      ? `Changed ${staff.name}'s attendance for ${fmtDay(date)}: "${describe(before)}" → "${describe(after)}"`
+      : `Typed in ${staff.name}'s attendance for ${fmtDay(date)}: ${describe(after)}`,
+    details: { date, before, after },
+    // Typed-in times are always worth a look: they skip the check-in request.
+    flagged: true,
+  })
+
   return NextResponse.json({ success: true, status, penalty_ngn: penalty })
 }

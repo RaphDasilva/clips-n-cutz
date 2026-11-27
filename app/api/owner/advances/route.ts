@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
 import { isLocalRequest, DEMO_STAFF_PREFIX } from '@/lib/env'
 import { advanceRemaining, advanceWeeklyDeduction } from '@/lib/advances'
+import { logAudit, naira } from '@/lib/audit'
 
 interface AdvanceRow {
   id:                 string
@@ -114,5 +115,12 @@ export async function POST(req: NextRequest) {
     .single() as { data: { id: string } | null; error: { message: string } | null }
 
   if (error || !data) return NextResponse.json({ error: 'Failed to record advance.' }, { status: 500 })
+
+  await logAudit(supabase, session, {
+    action:  'advance.add',
+    staffId,
+    summary: `Gave a ${naira(Math.round(amountNgn))} advance${weeklyCap ? ` (repay ${naira(weeklyCap)} a week)` : ''}${reason ? `: "${reason}"` : ''}`,
+    details: { advanceId: data.id, amount_ngn: Math.round(amountNgn), weekly_cap_ngn: weeklyCap, reason },
+  })
   return NextResponse.json({ advance: data }, { status: 201 })
 }

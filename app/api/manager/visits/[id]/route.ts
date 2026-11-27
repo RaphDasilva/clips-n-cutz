@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { verifySessionToken, SESSION_COOKIE } from '@/lib/auth-server'
+import { logAudit, naira } from '@/lib/audit'
 
 // Delete a visit. Same-day only — historical data is locked
 // against accidental edits that would corrupt past payouts.
@@ -85,6 +86,14 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
 
   const vRes = await supabase.from('visits').delete().eq('id', id)
   if (vRes.error) return NextResponse.json({ error: 'Failed to remove the visit.' }, { status: 500 })
+
+  await logAudit(supabase, session, {
+    action:    'visit.delete',
+    staffName: visit.users?.name ?? null,
+    summary:   `Deleted a ${naira(visit.total_ngn)} visit${visit.clients?.name ? ` for ${visit.clients.name}` : ''} (${serviceNames.join(', ') || 'no services'})${reason ? ` — reason: ${reason}` : ''}`,
+    details:   { visitId: visit.id, visit_date: visit.visit_date, total_ngn: visit.total_ngn, tip_ngn: visit.tip_ngn, reason, reasonNote },
+    flagged:   true,
+  })
 
   return NextResponse.json({ success: true })
 }

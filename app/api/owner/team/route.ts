@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { hashPIN } from '@/lib/auth'
+import { getRequestSession } from '@/lib/auth-server'
+import { logAudit } from '@/lib/audit'
 import type { User } from '@/types/database'
 
 export async function GET() {
@@ -50,5 +52,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Failed to create account.' }, { status: 500 })
   }
 
+  await logAudit(supabase, await getRequestSession(req), {
+    action:  'staff.add',
+    staffId: newUser.id, staffName: newUser.name,
+    summary: `Added a manager account for ${newUser.name} (${newUser.phone})`,
+    flagged: true,
+  })
   return NextResponse.json({ user: newUser }, { status: 201 })
 }

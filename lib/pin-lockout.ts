@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { verifyPIN } from '@/lib/auth'
+import { logAudit } from '@/lib/audit'
 
 // Shared PIN check with brute-force lockout.
 // Used by login, change-pin and update-profile so every place a PIN
@@ -90,6 +91,13 @@ export async function checkPINWithLockout(
   }
 
   if (lockUntil) {
+    // Someone may be guessing this PIN — tell the owner.
+    await logAudit(supabase, null, {
+      action:  'security.lockout',
+      staffId: user.id,
+      summary: `Account locked for ${LOCKOUT_MINUTES} minutes after ${MAX_FAILED_ATTEMPTS} wrong PINs`,
+      flagged: true,
+    })
     return { ok: false, status: 423, error: `Too many wrong attempts. Account locked for ${LOCKOUT_MINUTES} minutes.` }
   }
 

@@ -95,6 +95,7 @@ interface PayoutPending {
   penalty_ngn:        number
   manual_penalty_ngn: number
   advance_ngn:        number
+  penalty_carry_ngn?: number
   total_ngn:          number
   alreadyPaid:        { paid_at: string; paid_amount_ngn: number | null } | null
 }
@@ -542,6 +543,11 @@ export default function StaffHome() {
                 </p>
               </div>
             </div>
+            {!payout.pending.alreadyPaid && (payout.pending.penalty_carry_ngn ?? 0) > 0 && (
+              <p className="mt-3 text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+                Your penalties are {fmtNaira(payout.pending.penalty_carry_ngn ?? 0)} more than this week&apos;s pay. That amount will carry over to next week.
+              </p>
+            )}
             {payout.manualPenalties && payout.manualPenalties.length > 0 && (
               <div className="mt-3 pt-3 border-t border-[var(--border)]">
                 <p className="text-[var(--text-dim)] text-[10px] uppercase tracking-wider mb-1.5">Manual Penalties This Week</p>
