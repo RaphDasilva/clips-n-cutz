@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getRequestSession } from '@/lib/auth-server'
 
 interface VSRow {
   visit_id: string
@@ -16,13 +17,19 @@ interface VSRow {
 }
 
 export async function GET(req: NextRequest) {
-  const params   = new URL(req.url).searchParams
-  const staffId  = params.get('staffId')
-  const from     = params.get('from')
-  const to       = params.get('to')
+  // Always the logged-in person — a staffId in the URL is ignored so
+  // staff can't look at a colleague's earnings or clients.
+  const session = await getRequestSession(req)
+  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const staffId = session.id
 
-  if (!staffId || !from || !to) {
-    return NextResponse.json({ error: 'staffId, from, and to are required.' }, { status: 400 })
+  const params = new URL(req.url).searchParams
+  const from   = params.get('from') ?? ''
+  const to     = params.get('to')   ?? ''
+
+  const isDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d)
+  if (!isDate(from) || !isDate(to)) {
+    return NextResponse.json({ error: 'from and to dates are required (YYYY-MM-DD).' }, { status: 400 })
   }
 
   const supabase = createClient()

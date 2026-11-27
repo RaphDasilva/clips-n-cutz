@@ -49,3 +49,13 @@ export const SESSION_COOKIE = {
   sameSite: 'lax' as const,
   path:     '/',
 }
+
+// Who is making this request, read from the signed login cookie.
+// Always use this for "whose data is this" — never trust an id the
+// browser sends in the body or URL, because anyone can change those.
+export async function getRequestSession(
+  req: { cookies: { get(name: string): { value: string } | undefined } },
+): Promise<SessionUser | null> {
+  const token = req.cookies.get(COOKIE_NAME)?.value
+  return token ? verifySessionToken(token) : null
+}

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getRequestSession } from '@/lib/auth-server'
 
 interface VSRow {
   visit_id: string
@@ -23,8 +24,11 @@ interface ApptRow {
 }
 
 export async function GET(req: NextRequest) {
-  const staffId = new URL(req.url).searchParams.get('staffId')
-  if (!staffId) return NextResponse.json({ error: 'staffId required.' }, { status: 400 })
+  // Always the logged-in person — a staffId in the URL is ignored so
+  // staff can't look at a colleague's earnings or clients.
+  const session = await getRequestSession(req)
+  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const staffId = session.id
 
   const supabase = createClient()
   const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' })

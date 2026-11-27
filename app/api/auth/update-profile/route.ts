@@ -1,16 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { verifyPIN } from '@/lib/auth'
-import type { User } from '@/types/database'
+import { getRequestSession } from '@/lib/auth-server'
+import { checkPINWithLockout, type PinLockUser } from '@/lib/pin-lockout'
 
+// Edit your own name / phone. Always the logged-in user (from the
+// signed cookie) — a userId sent by the browser is ignored, so nobody
+// can change another person's login phone number.
 export async function POST(req: NextRequest) {
-  const body = await req.json()
-  const userId: string  = (body.userId  ?? '').trim()
-  const currentPIN: string = (body.currentPIN ?? '').trim()
-  const name: string    = (body.name    ?? '').trim()
-  const phone: string   = (body.phone   ?? '').trim()
+  const session = await getRequestSession(req)
+  if (!session) {
+    return NextResponse.json({ error: 'Session expired. Please log in again.' }, { status: 401 })
+  }
 
-  if (!userId || !currentPIN || !name || !phone) {
+  const body = await req.json().catch(() => ({}))
+  const currentPIN: string = String(body.currentPIN ?? '').trim()
+  const name: string       = String(body.name       ?? '').trim()
+  const phone: string      = String(body.phone      ?? '').trim()
+
+  if (!currentPIN || !name || !phone) {
     return NextResponse.json({ error: 'All fields are required.' }, { status: 400 })
   }
 
@@ -22,17 +29,17 @@ export async function POST(req: NextRequest) {
 
   const { data: user, error } = await supabase
     .from('users')
-    .select('*')
-    .eq('id', userId)
-    .single() as { data: User | null; error: { message: string } | null }
+    .select('id, phone, pin_hash, failed_pin_attempts, pin_locked_until')
+    .eq('id', session.id)
+    .single() as { data: (PinLockUser & { phone: string }) | null; error: unknown }
 
   if (error || !user) {
     return NextResponse.json({ error: 'User not found.' }, { status: 404 })
   }
 
-  const pinMatches = await verifyPIN(currentPIN, user.pin_hash)
-  if (!pinMatches) {
-    return NextResponse.json({ error: 'Current PIN is incorrect.' }, { status: 401 })
+  const check = await checkPINWithLockout(supabase, user, currentPIN, 'Current PIN is incorrect.')
+  if (!check.ok) {
+    return NextResponse.json({ error: check.error }, { status: check.status })
   }
 
   // Make sure no other user already has this phone number
@@ -41,8 +48,8 @@ export async function POST(req: NextRequest) {
       .from('users')
       .select('id')
       .eq('phone', phone)
-      .neq('id', userId)
-      .single()
+      .neq('id', user.id)
+      .maybeSingle()
     if (existing) {
       return NextResponse.json({ error: 'That phone number is already in use.' }, { status: 409 })
     }
@@ -51,7 +58,7 @@ export async function POST(req: NextRequest) {
   const { error: updateError } = await supabase
     .from('users')
     .update({ name, phone })
-    .eq('id', userId)
+    .eq('id', user.id)
 
   if (updateError) {
     return NextResponse.json({ error: 'Failed to save changes. Try again.' }, { status: 500 })
